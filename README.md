@@ -1,56 +1,59 @@
 # HLS Episode Archiver
 
-Small Python tools for collecting episode links from an xgcartoon page and downloading one episode at a time from its HLS stream.
+這是一組用 Python 寫的小工具，用來做兩件事：
 
-The downloader reads `episodes.json`, fetches the player metadata, downloads all `.ts` segments, then uses FFmpeg to remux the result into an `.mp4` file without re-encoding.
+1. 從 xgcartoon 播放頁抓出右側所有選集名稱和網址，存成 `episodes.json`
+2. 讀取 `episodes.json`，指定集數後下載 HLS 影片，最後用 FFmpeg 封裝成 `.mp4`
 
-## Requirements
+下載器會先抓 `.m3u8` 播放清單，再下載所有 `.ts` 分片，最後用 FFmpeg 做無損封裝。這個過程不會重新編碼，所以畫質不會被壓縮。
 
-- Python 3.10+
+## 需求
+
+- Python 3.10 或更新版本
 - FFmpeg
 
-This project uses only the Python standard library. No pip packages are required.
+這個專案只使用 Python 標準函式庫，不需要安裝任何 pip 套件。
 
-The downloader auto-detects FFmpeg in either of these places:
+下載器會自動尋找 FFmpeg：
 
-- `ffmpeg-*/bin/ffmpeg.exe` inside this project folder
-- `ffmpeg` available on `PATH`
+- 專案資料夾裡的 `ffmpeg-*/bin/ffmpeg.exe`
+- 或系統 `PATH` 裡的 `ffmpeg`
 
-You can also pass FFmpeg manually:
+也可以手動指定 FFmpeg：
 
 ```powershell
 .\.venv\Scripts\python.exe DownloadEpisode.py --index 3 --ffmpeg "E:\path\to\ffmpeg.exe"
 ```
 
-## Setup
+## 初始化
 
-Create and use a virtual environment:
+建立虛擬環境：
 
 ```powershell
 python -m venv .venv
 ```
 
-Run scripts through the venv Python:
+確認虛擬環境可以使用：
 
 ```powershell
 .\.venv\Scripts\python.exe --version
 ```
 
-## Build Episode List
+## 產生選集清單
 
-`Main.py` scrapes the episode names and page URLs into `episodes.json`.
+`Main.py` 會抓網頁右側選集，輸出成 `episodes.json`。
 
 ```powershell
 .\.venv\Scripts\python.exe Main.py
 ```
 
-Optional custom target:
+如果要指定其他播放頁：
 
 ```powershell
 .\.venv\Scripts\python.exe Main.py --url "https://www.xgcartoon.com/video/..." --output episodes.json
 ```
 
-The JSON format is:
+`episodes.json` 格式如下：
 
 ```json
 [
@@ -61,103 +64,129 @@ The JSON format is:
 ]
 ```
 
-## Download One Episode
+## 下載單集
 
-Episode indexes are 1-based:
+集數用 `--index` 指定，從 1 開始算：
 
-- `--index 1` downloads the first item in `episodes.json`
-- `--index 2` downloads the second item
+- `--index 1` 代表 `episodes.json` 第 1 筆
+- `--index 2` 代表 `episodes.json` 第 2 筆
+- `--index 3` 代表 `episodes.json` 第 3 筆
 
-Recommended stable command:
+建議使用比較穩的下載方式：
 
 ```powershell
 .\.venv\Scripts\python.exe DownloadEpisode.py --index 3 --workers 3 --retries 10
 ```
 
-Default output goes to:
+下載完成後會放在：
 
 ```text
 downloads\
 ```
 
-Default output format is MP4:
+預設會輸出成 MP4：
 
 ```text
 downloads\第03話 下山專家登場_720p.mp4
 ```
 
-## Useful Commands
+## 常用指令
 
-Preview stream info without downloading:
+只檢查影片資訊，不下載：
 
 ```powershell
 .\.venv\Scripts\python.exe DownloadEpisode.py --index 3 --dry-run
 ```
 
-Use a specific quality:
+指定畫質：
 
 ```powershell
 .\.venv\Scripts\python.exe DownloadEpisode.py --index 3 --quality 480p
 ```
 
-Output raw TS instead of MP4:
+輸出原始 `.ts`，不轉 MP4：
 
 ```powershell
 .\.venv\Scripts\python.exe DownloadEpisode.py --index 3 --format ts
 ```
 
-Keep the intermediate `.ts` file after MP4 remuxing:
+輸出 MP4，但保留中間產生的 `.ts`：
 
 ```powershell
 .\.venv\Scripts\python.exe DownloadEpisode.py --index 3 --keep-ts
 ```
 
-Download only the first few segments for testing:
+只下載前幾個分片，用來測試：
 
 ```powershell
 .\.venv\Scripts\python.exe DownloadEpisode.py --index 3 --limit-segments 3
 ```
 
-## Resume Behavior
+## 續傳
 
-You can stop a download with `Ctrl+C` and run the same command again later.
+下載中可以隨時按 `Ctrl+C` 停止。
 
-The downloader stores partial segment files in a folder like:
+未完成的分片會保存在類似這樣的資料夾：
 
 ```text
 downloads\第03話 下山專家登場_720p.ts.parts\
 ```
 
-When restarted, existing segment files are skipped and only missing segments are downloaded. Do not delete the `.ts.parts` folder if you want to resume.
+重新執行同一個下載指令時，程式會跳過已經存在的 `.ts` 分片，只下載缺少的部分。
 
-After a successful MP4 is created, the temporary `.ts` and `.ts.parts` files are removed unless `--keep-ts` is used.
+例如原本用這行：
 
-## Stability Notes
+```powershell
+.\.venv\Scripts\python.exe DownloadEpisode.py --index 3 --workers 3 --retries 10
+```
 
-The site can be flaky. If downloads appear stuck, it usually means one or more segments are timing out. The downloader now:
+中途停止後，再執行同一行即可續傳：
 
-- skips already-downloaded segments
-- retries failed segments
-- switches between known CDN domains
-- falls back to small HTTP Range requests for difficult segments
+```powershell
+.\.venv\Scripts\python.exe DownloadEpisode.py --index 3 --workers 3 --retries 10
+```
 
-If the CLI stays at the same percentage for a long time, press `Ctrl+C` and rerun with lower parallelism:
+如果想續傳，不要刪除 `.ts.parts` 資料夾。
+
+成功產生 MP4 後，程式會自動刪除暫存 `.ts` 和 `.ts.parts`。如果你有加 `--keep-ts`，則會保留中間的 `.ts` 檔。
+
+## 下載卡住時怎麼辦
+
+這個網站的 CDN 有時候不穩。如果 CLI 長時間停在同一個百分比，通常是某幾個 `.ts` 分片連線逾時。
+
+下載器目前會自動：
+
+- 跳過已經下載過的分片
+- 重試失敗的分片
+- 在不同 CDN 網域之間切換
+- 對特別難抓的分片改用 HTTP Range 小區塊下載
+
+如果還是看起來卡住，可以按 `Ctrl+C`，然後降低並行數重新執行：
 
 ```powershell
 .\.venv\Scripts\python.exe DownloadEpisode.py --index 3 --workers 2 --retries 12
 ```
 
-## Common Options
+並行數越低，速度越慢，但通常比較穩。
+
+## 重要參數
 
 ```text
---index N          Episode number in episodes.json, starting at 1
---quality best     best, 720p, 480p, 360p, or 240p
---workers N        Parallel segment downloads, default 6
---retries N        Retry count per segment, default 5
---format mp4       mp4 or ts
---dry-run          Print stream info only
+--index N          第幾集，從 1 開始
+--quality best     畫質，可用 best、720p、480p、360p、240p
+--workers N        同時下載幾個分片，預設 6
+--retries N        每個分片失敗時最多重試幾次，預設 5
+--format mp4       輸出格式，可用 mp4 或 ts
+--dry-run          只顯示影片資訊，不下載
+--keep-ts          轉成 MP4 後保留中間的 TS 檔
 ```
 
-## Notes
+## Git 忽略項目
 
-Downloaded videos, temporary segments, virtual environments, Python caches, and local FFmpeg builds are ignored by Git.
+以下內容不會被 Git 追蹤：
+
+- `.venv/`
+- `downloads/`
+- `ffmpeg-*/`
+- `__pycache__/`
+- 下載出來的 `.mp4`、`.ts`、暫存分片
