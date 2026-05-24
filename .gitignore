@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.py[cod]
+
+downloads/
+*.ts
+*.mp4
+*.part
+*.parts/
+
+ffmpeg-*/
+
+.env
+.env.*
