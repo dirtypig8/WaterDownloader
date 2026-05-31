@@ -75,7 +75,7 @@ python -m venv .venv
 建議使用比較穩的下載方式：
 
 ```powershell
-.\.venv\Scripts\python.exe DownloadEpisode.py --index 3 --workers 3 --retries 10
+.\.venv\Scripts\python.exe DownloadEpisode.py --index 3 --workers 2 --retries 10 --request-delay 1.5 --request-jitter 1.0
 ```
 
 下載完成後會放在：
@@ -137,13 +137,13 @@ downloads\第03話 下山專家登場_720p.ts.parts\
 例如原本用這行：
 
 ```powershell
-.\.venv\Scripts\python.exe DownloadEpisode.py --index 3 --workers 3 --retries 10
+.\.venv\Scripts\python.exe DownloadEpisode.py --index 3 --workers 2 --retries 10 --request-delay 1.5 --request-jitter 1.0
 ```
 
 中途停止後，再執行同一行即可續傳：
 
 ```powershell
-.\.venv\Scripts\python.exe DownloadEpisode.py --index 3 --workers 3 --retries 10
+.\.venv\Scripts\python.exe DownloadEpisode.py --index 3 --workers 2 --retries 10 --request-delay 1.5 --request-jitter 1.0
 ```
 
 如果想續傳，不要刪除 `.ts.parts` 資料夾。
@@ -174,8 +174,10 @@ downloads\第03話 下山專家登場_720p.ts.parts\
 ```text
 --index N          第幾集，從 1 開始
 --quality best     畫質，可用 best、720p、480p、360p、240p
---workers N        同時下載幾個分片，預設 6
+--workers N        同時下載幾個分片，預設 2
 --retries N        每個分片失敗時最多重試幾次，預設 5
+--request-delay S  每次 request 起跑至少間隔幾秒，預設 1.25
+--request-jitter S 額外隨機等待 0 到 S 秒，預設 0.75
 --format mp4       輸出格式，可用 mp4 或 ts
 --dry-run          只顯示影片資訊，不下載
 --keep-ts          轉成 MP4 後保留中間的 TS 檔
@@ -190,3 +192,23 @@ downloads\第03話 下山專家登場_720p.ts.parts\
 - `ffmpeg-*/`
 - `__pycache__/`
 - 下載出來的 `.mp4`、`.ts`、暫存分片
+
+## DownloadMissing.py
+
+用 Python 逐集檢查並下載缺少的集數。`downloads` 裡已經完成的檔案會跳過；還沒完成的 `.parts` 資料夾仍然可以續傳。
+
+```powershell
+.\.venv\Scripts\python.exe DownloadMissing.py
+```
+
+只檢查指定範圍：
+
+```powershell
+.\.venv\Scripts\python.exe DownloadMissing.py --start 4 --end 12
+```
+
+使用比較慢、比較溫和的設定：
+
+```powershell
+.\.venv\Scripts\python.exe DownloadMissing.py --workers 1 --request-delay 2.5 --request-jitter 2.0
+```
