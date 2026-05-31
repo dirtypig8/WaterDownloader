@@ -1,10 +1,12 @@
 import argparse
 import json
+import random
 import re
 import shutil
 import ssl
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -30,13 +32,59 @@ VIDEO_DOMAINS = (
     "xgct-video.bzcdn.net",
     "xgct-video.vzcdn.net",
 )
+VIDEO_RESOLUTIONS = (
+    "1280x720",
+    "842x480",
+    "640x360",
+    "352x240",
+)
 SEGMENT_TIMEOUT = 30
 RANGE_TIMEOUT = 30
+FFMPEG_TIMEOUT = 300
+DEFAULT_REQUEST_DELAY = 1.25
+DEFAULT_REQUEST_JITTER = 0.75
+DEFAULT_WORKERS = 2
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/125.0 Safari/537.36"
 )
+
+
+class RequestPacer:
+    def __init__(self, delay: float, jitter: float):
+        self.delay = max(0.0, delay)
+        self.jitter = max(0.0, jitter)
+        self._lock = threading.Lock()
+        self._next_at = 0.0
+
+    def configure(self, delay: float, jitter: float) -> None:
+        with self._lock:
+            self.delay = max(0.0, delay)
+            self.jitter = max(0.0, jitter)
+            self._next_at = 0.0
+
+    def wait(self) -> None:
+        spacing = self.delay
+        if self.jitter:
+            spacing += random.uniform(0.0, self.jitter)
+
+        with self._lock:
+            now = time.monotonic()
+            wait_for = max(0.0, self._next_at - now)
+            self._next_at = max(now, self._next_at) + spacing
+
+        if wait_for:
+            time.sleep(wait_for)
+
+
+REQUEST_PACER = RequestPacer(DEFAULT_REQUEST_DELAY, DEFAULT_REQUEST_JITTER)
+
+
+def configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
 
 
 def normalize_text(text: str) -> str:
@@ -90,13 +138,35 @@ def fetch_bytes(
     last_error = None
     for attempt in range(1, retries + 1):
         try:
+            REQUEST_PACER.wait()
             with urlopen(request, timeout=timeout, context=context) as response:
                 return response.read()
         except (HTTPError, URLError, TimeoutError, OSError) as exc:
             last_error = exc
             if attempt < retries:
-                time.sleep(min(2 * attempt, 10))
+                time.sleep(retry_sleep_seconds(attempt, exc, cap=30))
     raise last_error
+
+
+def retry_sleep_seconds(attempt: int, exc: Exception, cap: int = 30) -> float:
+    retry_after = None
+    if isinstance(exc, HTTPError):
+        retry_after_header = exc.headers.get("Retry-After")
+        if retry_after_header and retry_after_header.isdigit():
+            retry_after = int(retry_after_header)
+
+    if retry_after is not None:
+        return min(max(1, retry_after), cap)
+
+    return min(cap, (2**attempt) + random.uniform(0.5, 2.0))
+
+
+def describe_error(exc: Exception | None) -> str:
+    if exc is None:
+        return "unknown error"
+    if isinstance(exc, HTTPError):
+        return f"HTTP {exc.code} {exc.reason}"
+    return type(exc).__name__
 
 
 def fetch_text(
@@ -259,6 +329,22 @@ def segment_url_candidates(url: str) -> list[str]:
     return candidates
 
 
+def lower_quality_segment_urls(url: str) -> list[str]:
+    urls = []
+    for index, resolution in enumerate(VIDEO_RESOLUTIONS):
+        marker = f"/{resolution}/"
+        if marker not in url:
+            continue
+
+        for fallback_resolution in VIDEO_RESOLUTIONS[index + 1 :]:
+            fallback_url = url.replace(marker, f"/{fallback_resolution}/", 1)
+            if fallback_url not in urls:
+                urls.append(fallback_url)
+        break
+
+    return urls
+
+
 def discover_stream(episode_url: str, quality: str) -> tuple[dict, dict, str, list[str]]:
     page_html, working_episode_url = fetch_episode_page(episode_url)
     player_url = extract_player_url(page_html, working_episode_url)
@@ -297,17 +383,40 @@ def download_segment(
         if attempt < retries:
             print(
                 f"\nRetrying segment {segment_path.name} "
-                f"(attempt {attempt + 1}/{retries}) after {type(last_error).__name__}"
+                f"(attempt {attempt + 1}/{retries}) after {describe_error(last_error)}"
             )
-            time.sleep(min(2 * attempt, 8))
+            time.sleep(retry_sleep_seconds(attempt, last_error, cap=20))
 
     try:
         print(f"\nUsing range fallback for segment {segment_path.name}")
         return download_segment_by_ranges(segment_url, segment_path, referer, retries)
     except Exception as range_error:
-        raise RuntimeError(
-            f"Failed to download {segment_url}: {last_error}; range fallback failed: {range_error}"
-        )
+        fallback_error = range_error
+
+    for fallback_url in lower_quality_segment_urls(segment_url):
+        last_error = None
+        print(f"\nUsing lower-quality fallback for segment {segment_path.name}: {fallback_url}")
+        for attempt in range(1, retries + 1):
+            for candidate_url in segment_url_candidates(fallback_url):
+                try:
+                    data = fetch_bytes(candidate_url, referer=referer, timeout=SEGMENT_TIMEOUT, retries=1)
+                    segment_path.write_bytes(data)
+                    return len(data)
+                except (HTTPError, URLError, TimeoutError, OSError) as exc:
+                    last_error = exc
+
+            if attempt < retries:
+                time.sleep(retry_sleep_seconds(attempt, last_error, cap=20))
+
+        try:
+            return download_segment_by_ranges(fallback_url, segment_path, referer, retries)
+        except Exception as exc:
+            fallback_error = exc
+
+    raise RuntimeError(
+        f"Failed to download {segment_url}: {describe_error(last_error)}; "
+        f"range/lower-quality fallback failed: {fallback_error}"
+    )
 
 
 def probe_segment_size(segment_url: str, referer: str, retries: int) -> int:
@@ -320,6 +429,7 @@ def probe_segment_size(segment_url: str, referer: str, retries: int) -> int:
         for candidate_url in segment_url_candidates(segment_url):
             try:
                 request = Request(candidate_url, headers=headers)
+                REQUEST_PACER.wait()
                 with urlopen(request, timeout=RANGE_TIMEOUT, context=context) as response:
                     content_range = response.headers.get("Content-Range", "")
                     response.read()
@@ -330,7 +440,7 @@ def probe_segment_size(segment_url: str, referer: str, retries: int) -> int:
                 last_error = exc
 
         if attempt < retries:
-            time.sleep(min(2 * attempt, 8))
+            time.sleep(retry_sleep_seconds(attempt, last_error, cap=20))
 
     raise RuntimeError(f"Could not probe segment size: {last_error}")
 
@@ -372,7 +482,7 @@ def download_segment_by_ranges(
                         last_error = exc
                 else:
                     if attempt < retries:
-                        time.sleep(min(2 * attempt, 8))
+                        time.sleep(retry_sleep_seconds(attempt, last_error, cap=20))
                     continue
 
                 break
@@ -457,6 +567,7 @@ def remux_ts_to_mp4(ts_path: Path, mp4_path: Path, ffmpeg_path: Path) -> None:
     command = [
         str(ffmpeg_path),
         "-y",
+        "-nostdin",
         "-hide_banner",
         "-loglevel",
         "warning",
@@ -468,13 +579,27 @@ def remux_ts_to_mp4(ts_path: Path, mp4_path: Path, ffmpeg_path: Path) -> None:
         "+faststart",
         str(temp_path),
     ]
-    result = subprocess.run(
-        command,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        capture_output=True,
-    )
+    try:
+        result = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            timeout=FFMPEG_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if temp_path.exists():
+            temp_path.unlink()
+        output = exc.stderr or exc.stdout or ""
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", errors="replace")
+        detail = output.strip()
+        message = f"ffmpeg timed out after {FFMPEG_TIMEOUT} seconds during remux"
+        if detail:
+            message = f"{message}: {detail}"
+        raise RuntimeError(message) from exc
     if result.returncode != 0:
         message = (result.stderr or "").strip() or (result.stdout or "").strip() or "ffmpeg failed"
         raise RuntimeError(message)
@@ -485,6 +610,7 @@ def remux_ts_to_mp4(ts_path: Path, mp4_path: Path, ffmpeg_path: Path) -> None:
 
 
 def main():
+    configure_stdio()
     parser = argparse.ArgumentParser(description="Download one episode from episodes.json.")
     parser.add_argument("--episodes", default=EPISODES_FILE, help="Path to episodes.json.")
     parser.add_argument("--index", type=int, default=1, help="1-based episode index. Default: 1.")
@@ -512,14 +638,27 @@ def main():
         default=0,
         help="Download only the first N segments for a quick test. 0 means full episode.",
     )
-    parser.add_argument("--workers", type=int, default=6, help="Parallel segment downloads.")
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="Parallel segment downloads.")
     parser.add_argument("--retries", type=int, default=5, help="Retries per segment.")
+    parser.add_argument(
+        "--request-delay",
+        type=float,
+        default=DEFAULT_REQUEST_DELAY,
+        help="Minimum delay between request starts, shared by all workers. Default: 1.25.",
+    )
+    parser.add_argument(
+        "--request-jitter",
+        type=float,
+        default=DEFAULT_REQUEST_JITTER,
+        help="Random extra delay added to each request. Default: 0.75.",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Only print detected stream info without downloading.",
     )
     args = parser.parse_args()
+    REQUEST_PACER.configure(args.request_delay, args.request_jitter)
 
     episode = load_episode(args.index, Path(args.episodes))
     video_info, variant, player_url, segments = discover_stream(episode["url"], args.quality)
@@ -546,6 +685,11 @@ def main():
     print(f"Segments: {len(segments)}")
     if ffmpeg_path:
         print(f"FFmpeg: {ffmpeg_path}")
+    print(
+        "Request pacing: "
+        f"{max(0.0, args.request_delay):.2f}s + 0-{max(0.0, args.request_jitter):.2f}s jitter, "
+        f"{max(1, args.workers)} workers"
+    )
     print(f"Output: {output_path}")
 
     if args.dry_run:
